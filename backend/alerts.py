@@ -1,0 +1,207 @@
+"""
+alerts.py — Email (Gmail SMTP) + SMS (Twilio) alert service.
+
+Configure via .env file (see .env.example).
+Alerts fire only when risk_level is HIGH or CRITICAL.
+"""
+
+import smtplib
+import os
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from typing import Optional
+
+# ── Load env vars (python-dotenv) ─────────────────────────────────────────────
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass  # fallback to system env vars
+
+# ── Config ────────────────────────────────────────────────────────────────────
+GMAIL_USER     = os.getenv("GMAIL_USER", "")
+GMAIL_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")   # Gmail App Password (not your login password)
+ALERT_EMAIL_TO = os.getenv("ALERT_EMAIL_TO", "")       # Recipient email
+
+TWILIO_SID     = os.getenv("TWILIO_ACCOUNT_SID", "")
+TWILIO_TOKEN   = os.getenv("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM    = os.getenv("TWILIO_FROM_NUMBER", "")   # e.g. +14155551234
+ALERT_SMS_TO   = os.getenv("ALERT_SMS_TO", "")         # e.g. +919876543210
+
+TRIGGER_LEVELS = {"HIGH", "CRITICAL"}
+
+# ── Risk colours for HTML email ───────────────────────────────────────────────
+RISK_COLOR = {
+    "CRITICAL": "#ff4455",
+    "HIGH":     "#ff8c42",
+}
+
+DISASTER_ICONS = {
+    "Flood":     "🌊",
+    "Cyclone":   "🌀",
+    "Landslide": "⛰️",
+    "Tsunami":   "🌊",
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Email
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _build_email_html(city: str, result: dict) -> str:
+    color  = RISK_COLOR.get(result["risk_level"], "#ff8c42")
+    icon   = DISASTER_ICONS.get(result["disaster_type"], "⚡")
+    feats  = result.get("features", {})
+    alerts = result.get("alerts", [])
+    alerts_html = "".join(f"<li>{a}</li>" for a in alerts)
+
+    return f"""
+    <html><body style="margin:0;padding:0;background:#050b14;font-family:monospace;color:#cce8f4;">
+    <div style="max-width:560px;margin:30px auto;border:1px solid {color};border-radius:12px;overflow:hidden;">
+
+      <!-- Header -->
+      <div style="background:{color}22;border-bottom:1px solid {color};padding:20px 24px;">
+        <div style="font-size:11px;letter-spacing:3px;color:{color};margin-bottom:6px;">
+          ⚠ FLOODSENTINEL AI — DISASTER ALERT
+        </div>
+        <div style="font-size:22px;font-weight:700;color:#fff;">{city.upper()}</div>
+        <div style="font-size:13px;color:{color};margin-top:4px;letter-spacing:1px;">
+          {result["risk_level"]} RISK · {icon} {result["disaster_type"]}
+        </div>
+      </div>
+
+      <!-- Probability -->
+      <div style="padding:20px 24px;border-bottom:1px solid rgba(255,255,255,0.07);">
+        <div style="font-size:48px;font-weight:800;color:{color};line-height:1;">
+          {result["probability"]}%
+        </div>
+        <div style="font-size:10px;color:#5a7f99;letter-spacing:2px;margin-top:4px;">
+          FLOOD PROBABILITY · CONFIDENCE {result["confidence"]}%
+        </div>
+      </div>
+
+      <!-- Sensor data -->
+      <div style="padding:20px 24px;border-bottom:1px solid rgba(255,255,255,0.07);">
+        <div style="font-size:9px;letter-spacing:2px;color:#5a7f99;margin-bottom:12px;">SENSOR READINGS</div>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <tr>
+            <td style="padding:5px 0;color:#5a7f99;">Rainfall</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('rainfall','–')} mm</td>
+            <td style="padding:5px 0 5px 20px;color:#5a7f99;">River Level</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('river_level','–')} m</td>
+          </tr>
+          <tr>
+            <td style="padding:5px 0;color:#5a7f99;">Temperature</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('temperature','–')}°C</td>
+            <td style="padding:5px 0 5px 20px;color:#5a7f99;">Humidity</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('humidity','–')}%</td>
+          </tr>
+          <tr>
+            <td style="padding:5px 0;color:#5a7f99;">Elevation</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('elevation','–')} m</td>
+            <td style="padding:5px 0 5px 20px;color:#5a7f99;">Coords</td>
+            <td style="padding:5px 0;text-align:right;">{feats.get('latitude','–')}, {feats.get('longitude','–')}</td>
+          </tr>
+        </table>
+      </div>
+
+      <!-- Alerts -->
+      <div style="padding:20px 24px;border-bottom:1px solid rgba(255,255,255,0.07);">
+        <div style="font-size:9px;letter-spacing:2px;color:#5a7f99;margin-bottom:10px;">ACTION ALERTS</div>
+        <ul style="margin:0;padding-left:18px;font-size:12px;line-height:2;">
+          {alerts_html}
+        </ul>
+      </div>
+
+      <!-- Footer -->
+      <div style="padding:14px 24px;font-size:9px;color:#5a7f99;letter-spacing:1px;">
+        Generated by FloodSentinel AI · Automated Early Warning System
+      </div>
+    </div>
+    </body></html>
+    """
+
+
+def send_email_alert(city: str, result: dict) -> dict:
+    if result["risk_level"] not in TRIGGER_LEVELS:
+        return {"sent": False, "reason": f"Risk level {result['risk_level']} below threshold"}
+
+    if not all([GMAIL_USER, GMAIL_PASSWORD, ALERT_EMAIL_TO]):
+        return {"sent": False, "reason": "Email credentials not configured in .env"}
+
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = f"🚨 [{result['risk_level']}] Disaster Alert — {city.upper()} · {result['disaster_type']}"
+        msg["From"]    = f"FloodSentinel AI <{GMAIL_USER}>"
+        msg["To"]      = ALERT_EMAIL_TO
+
+        # Plain text fallback
+        plain = (
+            f"FLOODSENTINEL AI ALERT\n"
+            f"City: {city.upper()}\n"
+            f"Risk: {result['risk_level']}\n"
+            f"Type: {result['disaster_type']}\n"
+            f"Probability: {result['probability']}%\n"
+            f"Confidence: {result['confidence']}%\n\n"
+            + "\n".join(result.get("alerts", []))
+        )
+        msg.attach(MIMEText(plain, "plain"))
+        msg.attach(MIMEText(_build_email_html(city, result), "html"))
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(GMAIL_USER, GMAIL_PASSWORD)
+            server.sendmail(GMAIL_USER, ALERT_EMAIL_TO, msg.as_string())
+
+        return {"sent": True, "channel": "email", "to": ALERT_EMAIL_TO}
+
+    except Exception as e:
+        return {"sent": False, "channel": "email", "error": str(e)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SMS (Twilio)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def send_sms_alert(city: str, result: dict) -> dict:
+    if result["risk_level"] not in TRIGGER_LEVELS:
+        return {"sent": False, "reason": f"Risk level {result['risk_level']} below threshold"}
+
+    if not all([TWILIO_SID, TWILIO_TOKEN, TWILIO_FROM, ALERT_SMS_TO]):
+        return {"sent": False, "reason": "Twilio credentials not configured in .env"}
+
+    try:
+        from twilio.rest import Client
+        icon = DISASTER_ICONS.get(result["disaster_type"], "⚡")
+        body = (
+            f"🚨 FLOODSENTINEL ALERT\n"
+            f"City: {city.upper()}\n"
+            f"Risk: {result['risk_level']} | {icon} {result['disaster_type']}\n"
+            f"Probability: {result['probability']}%\n"
+            f"Action: {result['alerts'][0] if result.get('alerts') else 'Stay alert'}"
+        )
+        client = Client(TWILIO_SID, TWILIO_TOKEN)
+        message = client.messages.create(
+            body=body,
+            from_=TWILIO_FROM,
+            to=ALERT_SMS_TO
+        )
+        return {"sent": True, "channel": "sms", "to": ALERT_SMS_TO, "sid": message.sid}
+
+    except ImportError:
+        return {"sent": False, "channel": "sms", "error": "twilio package not installed. Run: pip install twilio"}
+    except Exception as e:
+        return {"sent": False, "channel": "sms", "error": str(e)}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Combined dispatcher
+# ─────────────────────────────────────────────────────────────────────────────
+
+def dispatch_alerts(city: str, result: dict) -> dict:
+    """Send all configured alerts. Called from /predict endpoint."""
+    email_result = send_email_alert(city, result)
+    sms_result   = send_sms_alert(city, result)
+    return {
+        "email": email_result,
+        "sms":   sms_result,
+    }
